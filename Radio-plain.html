@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Radio Stream</title>
+    <meta name="description" content="24/7 cloud radio transmission system — broadcast stream in development.">
+</head>
+<body>
+    <h1>Radio Stream</h1>
+    <p>Cloud Transmission System &mdash; <span id="liveClock">00:00:00</span></p>
+    <hr>
+
+    <h2>Error404404 Radio</h2>
+    <p>A real, synced 24/7 broadcast &mdash; no pause, no skip. Tune in and everyone hears the same moment.</p>
+    <p>Status: <strong id="liveLabel">STANDBY</strong> &nbsp; <span id="radioClock">--:--:--</span></p>
+    <hr>
+
+    <p><em>Now Transmitting</em></p>
+    <p><span id="npArt">♫</span> &nbsp; <strong id="npTitle">Tune in to start&hellip;</strong></p>
+    <p id="npArtist">&mdash;</p>
+    <progress id="npProgress" max="100" value="0" style="width:100%;display:block;"></progress>
+    <p><span id="npElapsed">0:00</span> / <span id="npDuration">0:00</span></p>
+    <hr>
+
+    <button id="tuneBtn">&#9654; Tune In</button>
+    &nbsp;<span id="radioStatus">Tap to tune in</span>
+    <hr>
+
+    <p><strong>Recently Played</strong></p>
+    <ol id="radioList"></ol>
+
+    <audio id="radioAudio" preload="auto"></audio>
+
+    <script src="radio-tracks.js" charset="utf-8"></script>
+    <script>
+    // Page clock
+    (function () {
+        const el = document.getElementById('liveClock');
+        if (el) { const t = () => el.textContent = new Date().toLocaleTimeString(); t(); setInterval(t, 1000); }
+    })();
+
+    document.addEventListener('DOMContentLoaded', () => {
+        const REPO  = ''; // set to 'username/repo' if not using radio-tracks.js
+        const AUDIO_RE = /\.(webm|mp3|ogg|wav|m4a|opus|aac|flac)$/i;
+
+        const audio = document.getElementById('radioAudio');
+        const $ = id => document.getElementById(id);
+        const fmt = s => { s = (isFinite(s) && s > 0) ? Math.floor(s) : 0; return Math.floor(s/60)+':'+String(s%60).padStart(2,'0'); };
+        const asArray = x => Array.isArray(x) ? x : (x ? [x] : []);
+        const titleFromFile = n => n.replace(/\.[^.]+$/,'').replace(/\s*\[[^\]]+\]\s*$/,'').replace(/_/g,' ').trim();
+        const encPath = p => p.split('/').map(encodeURIComponent).join('/');
+
+        let order = [], dur = [], total = 0, idx = -1, started = false, built = false, skips = 0;
+
+        async function cachedJSON(url, key, ttl) {
+            try { const h = JSON.parse(localStorage.getItem(key)); if (h && Date.now()-h.t < ttl) return h.d; } catch(e) {}
+            const r = await fetch(url); if (!r.ok) throw new Error(r.status);
+            const d = await r.json();
+            try { localStorage.setItem(key, JSON.stringify({t:Date.now(),d})); } catch(e) {}
+            return d;
+        }
+
+        async function listFolderAPI(path, type) {
+            if (!REPO) return [];
+            try {
+                const data = await cachedJSON(`https://api.github.com/repos/${REPO}/contents/${path}`, 'radio_dir_'+path, 600000);
+                return asArray(data).filter(f=>f.type==='file'&&AUDIO_RE.test(f.name)).sort((a,b)=>a.name.localeCompare(b.name)).map(f=>({title:titleFromFile(f.name),src:path+'/'+f.name,type}));
+            } catch(e) { return []; }
+        }
+
+        async function getFolders() {
+            if (window.RADIO_MANIFEST) {
+                const songs = asArray(window.RADIO_MANIFEST.songs), idents = asArray(window.RADIO_MANIFEST.idents);
+                if (songs.length || idents.length) return { songs, idents };
+            }
+            const [songs, idents] = await Promise.all([listFolderAPI('Songs','song'), listFolderAPI('DJI','ident')]);
+            return { songs, idents };
+        }
+
+        function rng(seed) { return function(){ seed|=0;seed=seed+0x6D2B79F5|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296; }; }
+        function shuffle(a, rand) { a=a.slice(); for(let i=a.length-1;i>0;i--){const j=Math.floor(rand()*(i+1));[a[i],a[j]]=[a[j],a[i]];} return a; }
+        const DAY_SEED = Math.floor(Date.now()/86400000);
+
+        async function buildOrder() {
+            let { songs, idents } = await getFolders();
+            songs = shuffle(songs, rng(DAY_SEED)); idents = shuffle(idents, rng(DAY_SEED+1));
+            order = []; const n = Math.max(songs.length, idents.length);
+            for (let i=0;i<n;i++) { if(songs.length) order.push(songs[i%songs.length]); if(idents.length) order.push(idents[i%idents.length]); }
+            if (!order.length) order = [{title:'Still Alive (demo)',src:'portal.mp3',type:'song',sec:0}];
+            dur = order.map(t=>(t.sec&&isFinite(t.sec)&&t.sec>0)?t.sec:(t.type==='ident'?15:180));
+            total = dur.reduce((a,b)=>a+b,0); idx = liveSlot().i; built = true;
+        }
+
+        function liveSlot() {
+            if (total<=0) return {i:Math.max(0,idx),offset:0};
+            let pos=(Date.now()/1000)%total, acc=0;
+            for (let i=0;i<order.length;i++) { if(pos<acc+dur[i]) return {i,offset:pos-acc}; acc+=dur[i]; }
+            return {i:0,offset:0};
+        }
+
+        function renderRecent() {
+            const ol=$('radioList'); ol.innerHTML=''; const seen=new Set();
+            for (let k=1;k<=5;k++) { const i=(idx-k+order.length*5)%order.length; if(i===idx||seen.has(i))break; seen.add(i); const li=document.createElement('li'); li.textContent=order[i].title+(order[i].type==='ident'?'  [DJI]':''); ol.appendChild(li); }
+            if (!ol.children.length) { const li=document.createElement('li'); li.textContent="Nothing played yet — you're at the top of the loop."; ol.appendChild(li); }
+        }
+
+        function showTrack() {
+            const t=order[idx]; if(!t)return;
+            $('npTitle').textContent=t.title; $('npArtist').textContent=t.type==='ident'?'DJ Intermission':'Error404404 Radio';
+            $('npArt').textContent=t.type==='ident'?'📻':'♫'; $('npDuration').textContent=fmt(dur[idx]||audio.duration); renderRecent();
+        }
+
+        function reflect() {
+            if (!started) { $('liveLabel').textContent='STANDBY'; $('tuneBtn').textContent='▶ Tune In'; $('radioStatus').textContent='Tap Tune In to listen'; }
+            else if (audio.muted||audio.volume===0) { $('liveLabel').textContent='MUTED'; $('tuneBtn').textContent='🔇 Unmute'; $('radioStatus').textContent='Live — your audio is muted'; }
+            else { $('liveLabel').textContent='LIVE'; $('tuneBtn').textContent='🔊 Mute'; $('radioStatus').textContent='On air — live'; }
+        }
+
+        function cue(i, offset) {
+            idx=((i%order.length)+order.length)%order.length; showTrack();
+            audio.src=encPath(order[idx].src); audio.play().catch(()=>{});
+            const off=offset||0;
+            if (off>0.5) { const seek=()=>{try{audio.currentTime=off;}catch(e){}}; if(audio.readyState>=1)seek(); else audio.addEventListener('loadedmetadata',seek,{once:true}); }
+        }
+
+        audio.addEventListener('timeupdate', () => {
+            const d=(dur[idx]&&dur[idx]>0)?dur[idx]:(audio.duration||0);
+            const prog=$('npProgress'); if(prog) prog.value=d?Math.min(100,audio.currentTime/d*100):0;
+            $('npElapsed').textContent=fmt(audio.currentTime);
+        });
+        audio.addEventListener('loadedmetadata', ()=>{ $('npDuration').textContent=fmt(dur[idx]||audio.duration); });
+        audio.addEventListener('playing', ()=>{ skips=0; reflect(); });
+        audio.addEventListener('ended', ()=>{ if(started) cue(idx+1,0); });
+        audio.addEventListener('error', ()=>{ if(!started)return; if(++skips>order.length){$('radioStatus').textContent='No playable tracks in this browser';return;} cue(idx+1,0); });
+
+        document.addEventListener('visibilitychange', ()=>{
+            if(document.hidden||!started)return;
+            const {i,offset}=liveSlot();
+            if(i!==idx||Math.abs(audio.currentTime-offset)>5)cue(i,offset);
+            else if(audio.paused&&!audio.muted)audio.play().catch(()=>{});
+        });
+
+        const clock=()=>{ $('radioClock').textContent=new Date().toLocaleTimeString(); }; setInterval(clock,1000); clock();
+
+        $('tuneBtn').addEventListener('click', async ()=>{
+            if(started){audio.muted=!audio.muted;reflect();return;}
+            if(!built){$('npTitle').textContent='Tuning in…';await buildOrder();}
+            started=true; audio.muted=false; const s=liveSlot(); cue(s.i,s.offset); reflect();
+        });
+
+        $('radioStatus').textContent='Loading station…';
+        buildOrder().then(()=>{showTrack();reflect();}).catch(err=>console.warn('Radio init error:',err));
+    });
+    </script>
+</body>
+</html>
